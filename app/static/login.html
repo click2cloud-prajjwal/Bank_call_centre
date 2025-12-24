@@ -304,14 +304,16 @@
           sessionStorage.setItem('session_id', data.session_id);
           sessionStorage.setItem('phone', data.phone);
           sessionStorage.setItem('name', data.name);
-          sessionStorage.setItem('accounts_count', data.accounts?.length || 0);
-          sessionStorage.setItem('user_id', data.user_id|| 0);
-          // Calculate total transactions (would be better from server)
-          sessionStorage.setItem('transactions_count', 0);
+          sessionStorage.setItem('user_id', data.user_id || 0);
+          sessionStorage.setItem('accounts_count', data.accounts_count || 0);
+          
+          // ✅ Store balance information
+          sessionStorage.setItem('total_balance', data.total_balance || '0.00');
+          sessionStorage.setItem('total_available', data.total_available || '0.00');
           
           // Redirect to chat
           setTimeout(() => {
-            window.location.href = '/chat_page';
+              window.location.href = '/chat_page';
           }, 1000);
           
         } else {

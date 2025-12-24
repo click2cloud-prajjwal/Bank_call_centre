@@ -80,19 +80,19 @@ active_transcription_clients: Dict[int, dict] = {}
 @app.get("/", response_class=HTMLResponse)
 async def serve_home():
     """Serve login page"""
-    with open("static/login.html", "r") as f:
+    with open("static/login.html", "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
 
 @app.get("/chat_page", response_class=HTMLResponse)
 async def serve_chat():
     """Serve chat interface"""
-    with open("static/chat.html", "r") as f:
+    with open("static/chat.html", "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
 
 @app.get("/call_page", response_class=HTMLResponse)
 async def serve_call():
     """Serve call transcription interface"""
-    with open("static/connect_call.html", "r") as f:
+    with open("static/connect_call.html", "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read())
 
 # ========================================
@@ -137,13 +137,20 @@ async def login(request: Request):
         # Get user accounts
         accounts = auth_service.get_user_accounts(result["phone"])
         
+        # ✅ Calculate total balance
+        total_balance = sum(acc.get('balance_current', 0) for acc in accounts)
+        total_available = sum(acc.get('balance_available', 0) for acc in accounts)
+        
         return JSONResponse({
             "success": True,
             "session_id": session_id,
             "phone": result["phone"],
             "name": result["name"],
-            "accounts": accounts,
             "user_id": result["user_id"],
+            "accounts": accounts,
+            "accounts_count": len(accounts),
+            "total_balance": f"{total_balance:,.2f}",  # ✅ Format with commas
+            "total_available": f"{total_available:,.2f}",  # ✅ Format with commas
             "message": result["message"]
         })
         
@@ -318,6 +325,12 @@ async def handle_incoming_call(request: Request):
             'call_start': datetime.now(),
             'conversation_history': []
         }
+        
+        print(f"✅ Session created for user_id: {user_id}")
+        print(f"📊 Session data: {voice_sessions[str(user_id)]}")
+        
+        # Small delay to ensure session is committed
+        await asyncio.sleep(0.1)
 
         # Create welcome response
         response = plivoxml.ResponseElement()
@@ -332,8 +345,11 @@ async def handle_incoming_call(request: Request):
         ))
 
         # Connect to WebSocket media stream
+        ws_url = f'{HOST_URL}/media-stream?user_id={user_id}'
+        print(f"🔗 WebSocket URL: {ws_url}")
+        
         response.add(plivoxml.StreamElement(
-            f'{HOST_URL}/media-stream?user_id={user_id}',
+            ws_url,
             bidirectional=True,
             streamTimeout=86400,
             keepCallAlive=True,
@@ -341,40 +357,82 @@ async def handle_incoming_call(request: Request):
             audioTrack="inbound"
         ))
 
-        return HTMLResponse(
-            '<?xml version="1.0" encoding="UTF-8"?>\n' + response.to_string(),
-            media_type="application/xml"
-        )
+        xml_response = '<?xml version="1.0" encoding="UTF-8"?>\n' + response.to_string()
+        print(f"✅ Returning Plivo XML response")
+        print(f"📋 XML Response:\n{xml_response}")
+        print("="*60)
+        
+        return HTMLResponse(xml_response, media_type="application/xml")
 
     except Exception as e:
-        print(f"Error in incoming call: {e}")
+        print(f"❌ Error in incoming call: {e}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.websocket("/media-stream")
 async def handle_media_stream(websocket: WebSocket):
     """Handle Plivo media stream for voice interaction"""
+    print("="*60)
+    print("🎤 WEBSOCKET CONNECTION ATTEMPT")
+    print("="*60)
+    
     await websocket.accept()
+    print("✅ WebSocket accepted")
 
     # Get User ID from query params
     query_params = parse_qs(websocket.url.query)
     user_id_param = query_params.get("user_id", [None])[0]
+    
+    print(f"📋 Query params: {query_params}")
+    print(f"👤 User ID from params: {user_id_param}")
 
     if not user_id_param:
-        await websocket.close()
+        print("❌ No user_id in query params - closing connection")
+        await websocket.close(code=1008, reason="Missing user_id parameter")
         return
 
     user_id_str = str(user_id_param)
+    print(f"🔍 Looking for session: {user_id_str}")
+    print(f"📊 Active sessions: {list(voice_sessions.keys())}")
 
-    if user_id_str not in voice_sessions:
-        await websocket.close()
+    # ✅ FIX: Wait for session to be created (up to 10 seconds)
+    session = None
+    max_wait = 10  # seconds
+    wait_interval = 0.5  # check every 500ms
+    
+    for i in range(int(max_wait / wait_interval)):
+        if user_id_str in voice_sessions:
+            session = voice_sessions[user_id_str]
+            print(f"✅ Session found after {i * wait_interval:.1f}s")
+            break
+        
+        if i == 0:
+            print(f"⏳ Waiting for session to be created...")
+        
+        await asyncio.sleep(wait_interval)
+    
+    if not session:
+        print(f"❌ Session not found for user_id: {user_id_str} after {max_wait}s wait")
+        print(f"📊 Available sessions: {list(voice_sessions.keys())}")
+        await websocket.close(code=1008, reason="Session not found")
         return
 
-    session = voice_sessions[user_id_str]
-    print(f"Voice session started for user_id {user_id_str}")
+    print(f"✅ Session data: {session}")
+    print(f"🎙️ Voice session started for user_id {user_id_str}")
 
+    # Rest of your existing code...
     # Create Azure recognizer and stream
-    recognizer, stream = create_azure_speech_recognizer()
+    try:
+        print("🔧 Creating Azure Speech recognizer...")
+        recognizer, stream = create_azure_speech_recognizer()
+        print("✅ Azure Speech recognizer created")
+    except Exception as e:
+        print(f"❌ Failed to create Azure recognizer: {e}")
+        import traceback
+        traceback.print_exc()
+        await websocket.close(code=1011, reason="Speech recognizer creation failed")
+        return
+
     processing_response = False
 
     # Get the current running loop
@@ -392,9 +450,10 @@ async def handle_media_stream(websocket: WebSocket):
         if not final_text:
             return
 
-        print(f"[Final] User said: {final_text}")
+        print(f"✅ [Final] User said: {final_text}")
 
         if processing_response:
+            print("⚠️  Already processing, skipping...")
             return
 
         processing_response = True
@@ -410,8 +469,11 @@ async def handle_media_stream(websocket: WebSocket):
             try:
                 phone_number = session["caller_phone"]
                 processed_phone = phone_number[-10:] if len(phone_number) >= 10 else phone_number
+                
+                print(f"💾 Saving user transcript...")
                 await save_conversation_transcript(session, "user", final_text)
                 
+                print(f"🤖 Processing with orchestrator...")
                 # Use orchestrator
                 chat_response = orchestrator.process_query(
                     processed_phone,
@@ -424,7 +486,7 @@ async def handle_media_stream(websocket: WebSocket):
                     "Sorry, I could not understand that."
                 )
 
-                print(f"[Assistant] {assistant_message}")
+                print(f"✅ [Assistant] {assistant_message}")
 
                 session["conversation_history"].append({
                     "role": "assistant",
@@ -432,12 +494,15 @@ async def handle_media_stream(websocket: WebSocket):
                     "timestamp": datetime.now().isoformat()
                 })
 
+                print(f"💾 Saving assistant transcript...")
                 await save_conversation_transcript(session, "assistant", assistant_message)
 
+                print(f"🔊 Converting to speech...")
                 audio_bytes = azure_text_to_speech(assistant_message)
                 audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
                 if websocket.client_state == WebSocketState.CONNECTED:
+                    print(f"📤 Sending audio to Plivo ({len(audio_bytes)} bytes)")
                     await websocket.send_json({
                         "event": "playAudio",
                         "media": {
@@ -446,70 +511,131 @@ async def handle_media_stream(websocket: WebSocket):
                             "payload": audio_b64
                         }
                     })
+                    print("✅ Audio sent successfully")
+                else:
+                    print(f"⚠️  WebSocket not connected, state: {websocket.client_state}")
 
             except Exception as e:
-                print(f"Error processing chat: {e}")
+                print(f"❌ Error processing chat: {e}")
+                import traceback
+                traceback.print_exc()
             finally:
                 nonlocal processing_response
                 processing_response = False
+                print("✅ Processing complete")
 
         asyncio.run_coroutine_threadsafe(process_chat(), loop)
 
+    def session_stopped_handler(evt):
+        print(f"⚠️  Speech recognition session stopped: {evt}")
+
+    def canceled_handler(evt):
+        print(f"⚠️  Speech recognition canceled: {evt}")
+
+    # Connect handlers
     recognizer.recognizing.connect(recognizing_handler)
     recognizer.recognized.connect(recognized_handler)
+    recognizer.session_stopped.connect(session_stopped_handler)
+    recognizer.canceled.connect(canceled_handler)
 
-    # Start continuous recognition
-    recognizer.start_continuous_recognition()
+    # Start continuous recognition with retry
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            print(f"🎙️ Starting continuous recognition (attempt {attempt + 1}/{max_retries})...")
+            recognizer.start_continuous_recognition()
+            print("✅ Recognition started successfully")
+            break
+        except Exception as e:
+            print(f"⚠️  Attempt {attempt + 1} failed: {e}")
+            if attempt == max_retries - 1:
+                print(f"❌ All {max_retries} attempts failed")
+                import traceback
+                traceback.print_exc()
+                await websocket.close(code=1011, reason="Recognition start failed")
+                return
+            await asyncio.sleep(1)
 
     # Receive audio from Plivo
     try:
+        print("🎧 Listening for Plivo audio stream...")
+        message_count = 0
+        last_activity = datetime.now()
+        
         async for message in websocket.iter_text():
+            message_count += 1
+            last_activity = datetime.now()
+            
+            if message_count % 100 == 0:
+                print(f"📊 Processed {message_count} audio packets | Last activity: {last_activity.strftime('%H:%M:%S')}")
+            
             data = json.loads(message)
 
             if data.get("event") == "media":
                 if processing_response:
                     processing_response = False
-                    print("User interrupted – stopping audio")
+                    print("🛑 User interrupted – stopping audio")
                     if websocket.client_state == WebSocketState.CONNECTED:
                         await websocket.send_json({"event": "stopAudio"})
 
+                # Convert audio from mu-law 8kHz to PCM 16kHz
                 audio = base64.b64decode(data["media"]["payload"])
                 audio = audioop.ulaw2lin(audio, 2)
                 audio = audioop.ratecv(audio, 2, 1, 8000, 16000, None)[0]
                 stream.write(audio)
 
             elif data.get("event") == "start":
-                print(f"Plivo stream started: {data['start']['streamId']}")
+                print(f"✅ Plivo stream started: {data['start'].get('streamId', 'unknown')}")
 
             elif data.get("event") == "stop":
-                print("Plivo call ended")
+                print("🛑 Plivo call ended")
                 break
 
     except WebSocketDisconnect:
-        print("Plivo WebSocket disconnected")
+        print("🔌 Plivo WebSocket disconnected")
     except Exception as e:
-        print(f"Error in media stream: {e}")
+        print(f"❌ Error in media stream: {e}")
         traceback.print_exc()
     finally:
-        recognizer.stop_continuous_recognition()
-        stream.close()
+        print("🧹 Cleaning up...")
+        try:
+            recognizer.stop_continuous_recognition()
+            print("✅ Recognition stopped")
+        except:
+            pass
+        
+        try:
+            stream.close()
+            print("✅ Stream closed")
+        except:
+            pass
 
-        print(f"Closing session for user_id {user_id_str}")
+        print(f"📞 Closing session for user_id {user_id_str}")
 
         # Call disconnect API
         user_id = session.get('user_id')
         token_id = session.get('token_id')
 
         if user_id and token_id:
+            print(f"📞 Disconnecting call - User: {user_id}, Token: {token_id}")
             disconnect_model = ConnectCallModel(
                 ActionMode=23,
                 UserID=user_id,
                 TokenID=token_id
             )
-            await disconnect_call(disconnect_model)
+            try:
+                await disconnect_call(disconnect_model)
+                print("✅ Call disconnected successfully")
+            except Exception as e:
+                print(f"⚠️  Error disconnecting call: {e}")
 
-        del voice_sessions[user_id_str]
-
+        if user_id_str in voice_sessions:
+            del voice_sessions[user_id_str]
+            print(f"✅ Session deleted for user_id {user_id_str}")
+        
+        print("="*60)
+        print("🏁 WEBSOCKET CONNECTION ENDED")
+        print("="*60)
 # ========================================
 # TRANSCRIPTION FUNCTIONS
 # ========================================
@@ -635,43 +761,97 @@ async def watch_changes():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket for real-time transcription updates"""
     await websocket.accept()
     sid = str(id(websocket))
     active_clients[sid] = {"socket": websocket, "filter": None}
 
+    print(f"📱 Transcription WebSocket connected: {sid}")
+
     try:
         while True:
             data = await websocket.receive_json()
+            print(f"📥 Received filter data: {data}")
+
             filter_data = {
                 "user_id": int(data.get("user_id")),
                 "token_id": int(data.get("token_id")),
                 "call_id": int(data.get("call_id"))
             }
+
             active_clients[sid]["filter"] = filter_data
+            print(f"🔍 Looking for transcript with filter: {filter_data}")
+
             existing = await call_transcript_collection.find_one(filter_data)
-            if existing:
-                await websocket.send_json({"type": "initial", "messages": parse_conversation(existing)})
-    except:
-        pass
+
+            await websocket.send_json({
+                "type": "initial",
+                "messages": parse_conversation(existing) if existing else []
+            })
+
+    except Exception as e:
+        print(f"⚠️ Transcription WebSocket error: {e}")
     finally:
-        del active_clients[sid]
+        active_clients.pop(sid, None)
+        print(f"🔌 Transcription WebSocket disconnected: {sid}")
+
 
 async def fetch_call_logs(user_id: int) -> list:
-    """Fetch call logs"""
+    """Fetch call logs for a user"""
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(as_dict=True)
-        cursor.execute(SQL_QUERY_TEMPLATE, (user_id,))
-        return cursor.fetchall() or []
-    except:
+        conn = get_db_connection()  # Use pyodbc instead of get_db_connection
+        cursor = conn.cursor()
+        
+        # Updated query to match your actual tables
+        query = """
+            SELECT TOP 10
+            CCIssueToken.TokenID,
+            CCIssueToken.TokenNumber,
+            CCIssueToken.user_id,
+            CCIssueToken.Status AS TokenStatus,
+            CCCallLog.CallID,
+            CCCallLog.CallUniqueID,
+            CCCallLog.InteractionDate,
+            CCCallLog.CallStartTime,
+            CCCallLog.CallEndTime,
+            CCCallLog.CallDuration,
+            CCCallLog.CallStatus,
+            CCCallLog.Notes,
+            user_identity.phone,
+            user_identity.full_name,
+            user_identity.email,
+            user_identity.date_of_birth,
+            user_identity.address_street,
+            user_identity.address_city,
+            user_identity.address_state,
+            user_identity.address_zip,
+            user_identity.address_country
+        FROM CCCallLog
+        INNER JOIN CCIssueToken 
+            ON CCCallLog.TokenID = CCIssueToken.TokenID
+        INNER JOIN user_identity 
+            ON CCIssueToken.user_id = user_identity.user_id
+        WHERE CCIssueToken.user_id = %s
+        AND CCIssueToken.Status IN ('Open','InProgress','Closed')
+        ORDER BY CCCallLog.CallStartTime DESC;
+        """
+        
+        cursor.execute(query, (user_id,))
+        
+        # Convert to dict
+        from core.db.sql import rows_to_dict
+        results = rows_to_dict(cursor)
+        
+        cursor.close()
+        conn.close()
+        
+        print(f"📊 Fetched {len(results)} call logs for user_id {user_id}")
+        return results
+        
+    except Exception as e:
+        print(f"❌ Error fetching call logs: {e}")
+        import traceback
+        traceback.print_exc()
         return []
-    finally:
-        try:
-            cursor.close()
-            conn.close()
-        except:
-            pass
 
 async def call_log_watcher(user_id: int):
     """Watch for call log changes"""
@@ -699,16 +879,38 @@ async def call_log_watcher(user_id: int):
 async def websocket_endpoint_transcription(websocket: WebSocket, user_id: int):
     """WebSocket for call log updates"""
     await websocket.accept()
+    print(f"📱 Call logs WebSocket connected for user_id: {user_id}")
+    
     if user_id not in active_transcription_clients:
         active_transcription_clients[user_id] = []
         asyncio.create_task(call_log_watcher(user_id))
+    
     active_transcription_clients[user_id].append(websocket)
+    
     try:
+        # Send initial data
+        print(f"📊 Fetching initial call logs for user_id: {user_id}")
         initial_data = await fetch_call_logs(user_id)
-        await websocket.send_text(json.dumps({"type": "init", "data": convert_datetime_to_str(initial_data)}))
+        
+        if initial_data:
+            print(f"✅ Sending {len(initial_data)} initial call logs")
+            await websocket.send_text(json.dumps({
+                "type": "init", 
+                "data": convert_datetime_to_str(initial_data)
+            }))
+        else:
+            print(f"⚠️ No call logs found for user_id: {user_id}")
+            await websocket.send_text(json.dumps({
+                "type": "init", 
+                "data": []
+            }))
+        
+        # Keep connection alive
         while True:
             await websocket.receive_text()
+            
     except WebSocketDisconnect:
+        print(f"🔌 Call logs WebSocket disconnected for user_id: {user_id}")
         active_transcription_clients[user_id].remove(websocket)
         if not active_transcription_clients[user_id]:
             del active_transcription_clients[user_id]

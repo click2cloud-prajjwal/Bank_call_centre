@@ -1,8 +1,8 @@
-# routes.py - Call Management Routes (FIXED)
+# routes.py - Call Management Routes (OPTIMIZED - Using pyodbc)
 from fastapi import HTTPException, APIRouter
 from pydantic import BaseModel
-from core.db.sql import get_db_connection  # FIXED: correct path
-from core.utils.utils import convert_datetime_to_str  # FIXED: correct path
+from core.db.sql import get_connection, rows_to_dict, row_to_dict
+from core.utils.utils import convert_datetime_to_str
 
 router = APIRouter()
 
@@ -30,23 +30,31 @@ async def connect_call(data: ConnectCallModel):
         }
     """
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(as_dict=True)
+        conn = get_connection()  # ✅ Use pyodbc (proven working)
+        cursor = conn.cursor()
 
-        query = f"""
+        # Execute stored procedure with OUTPUT parameter
+        query = """
             DECLARE @TokenOutput INT;
             EXEC dbo.SP_ManageCall
-                @ActionMode = {data.ActionMode},
-                @UserID = {data.UserID},
+                @ActionMode = ?,
+                @UserID = ?,
                 @TokenID = @TokenOutput OUTPUT;
             SELECT @TokenOutput AS TokenID;
         """
-        cursor.execute(query)
-        results = cursor.fetchall()
-        callId = results[0]['CallID']
+        
+        cursor.execute(query, (data.ActionMode, data.UserID))
+        
+        # Get main results
+        results = rows_to_dict(cursor)
+        
+        # Get CallID from first result
+        callId = results[0]['CallID'] if results and 'CallID' in results[0] else None
 
+        # Move to next result set (OUTPUT parameter)
         cursor.nextset()
-        token_output = cursor.fetchone()
+        token_row = cursor.fetchone()
+        token_output = row_to_dict(cursor, token_row)
 
         conn.commit()
         cursor.close()
@@ -54,10 +62,11 @@ async def connect_call(data: ConnectCallModel):
 
         return {
             "status": "success",
-            "token_id": token_output["TokenID"],
+            "token_id": token_output["TokenID"] if token_output else None,
             "callId": callId,
             "result": results
         }
+        
     except Exception as e:
         print(f"❌ Error in connect_call: {e}")
         import traceback
@@ -81,30 +90,34 @@ async def disconnect_call(data: ConnectCallModel):
         }
     """
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(as_dict=True)
+        conn = get_connection()  # ✅ Use pyodbc
+        cursor = conn.cursor()
 
-        query = f"""
-            DECLARE @CallID INT;
+        query = """
             EXEC dbo.SP_ManageCall
-                @ActionMode = {data.ActionMode},
-                @UserID = {data.UserID},
-                @TokenID = {data.TokenID};
+                @ActionMode = ?,
+                @UserID = ?,
+                @TokenID = ?;
         """
-        cursor.execute(query)
-        results = cursor.fetchall()
+        
+        cursor.execute(query, (data.ActionMode, data.UserID, data.TokenID))
+        
+        # Get results
+        results = rows_to_dict(cursor)
 
         conn.commit()
         cursor.close()
         conn.close()
-        print(f"Call disconnect result: {results}")
+        
+        print(f"✅ Call disconnect result: {results}")
 
         return {
             "status": "success",
             "result": results,
-            "token_id": results[0]['TokenID'] if results else None,
-            "callId": results[0]['CallID'] if results else None
+            "token_id": results[0]['TokenID'] if results and 'TokenID' in results[0] else None,
+            "callId": results[0]['CallID'] if results and 'CallID' in results[0] else None
         }
+        
     except Exception as e:
         print(f"❌ Error in disconnect_call: {e}")
         import traceback
@@ -124,7 +137,7 @@ async def handle_call_disconnect(user_id: int, token_id: int):
         dict: Disconnect result or None if error
     """
     try:
-        print(f"Handling call disconnect for user_id: {user_id}, token_id: {token_id}")
+        print(f"🔄 Handling call disconnect for user_id: {user_id}, token_id: {token_id}")
 
         disconnect_model = ConnectCallModel(
             ActionMode=23,  # Disconnect action mode
@@ -133,8 +146,9 @@ async def handle_call_disconnect(user_id: int, token_id: int):
         )
 
         result = await disconnect_call(disconnect_model)
-        print(f"Call disconnect result: {result}")
+        print(f"✅ Call disconnect successful: {result}")
         return result
+        
     except Exception as e:
         print(f"❌ Error disconnecting call: {e}")
         import traceback
@@ -158,19 +172,20 @@ async def get_call_history(user_id: int):
         }
     """
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(as_dict=True)
+        conn = get_connection()  # ✅ Use pyodbc
+        cursor = conn.cursor()
 
-        query = f"""
-            DECLARE @CallID INT;
+        query = """
             EXEC dbo.SP_ManageCall
                 @ActionMode = 51,
-                @UserID = {user_id},
+                @UserID = ?,
                 @TokenID = NULL;
         """
 
-        cursor.execute(query)
-        results = cursor.fetchall()
+        cursor.execute(query, (user_id,))
+        
+        # Get results
+        results = rows_to_dict(cursor)
 
         conn.commit()
         cursor.close()

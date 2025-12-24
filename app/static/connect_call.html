@@ -365,7 +365,7 @@
 <!--</div>-->
 
 <!--<script>-->
-<!--    const API_BASE = "http://192.168.0.45:8081"; // Update this to your backend domain-->
+<!--    const API_BASE = window.location.origin; // Update this to your backend domain-->
 <!--    let wsCallLogs = null;-->
 <!--    let wsTranscription = null;-->
 <!--    let currentCallData = null;-->
@@ -1091,7 +1091,7 @@
 </div>
 
 <script>
-    const API_BASE = "http://192.168.0.45:8081";
+    const API_BASE = window.location.origin; // ✅ Use current page's origin
     let wsCallLogs = null;
     let wsTranscription = null;
     let currentCallData = null;

@@ -1,6 +1,3 @@
-# db.py - Unified Database Module
-# Merged from Repository 1 (pyodbc) and Repository 2 (pymssql + SQLAlchemy)
-
 import os
 import pyodbc
 import pymssql
@@ -13,13 +10,13 @@ load_dotenv()
 # CONFIGURATION
 # ========================================
 
-# Primary SQL Server Configuration (Repository 1 style)
-SQL_SERVER = os.getenv("SQL_SERVER")          # e.g. "10.0.0.5,1433"
+# Primary SQL Server Configuration
+SQL_SERVER = os.getenv("SQL_SERVER")          # e.g. "192.168.3.4,1433"
 SQL_DATABASE = os.getenv("SQL_DATABASE")      # e.g. "BankData"
 SQL_USERNAME = os.getenv("SQL_USERNAME")
 SQL_PASSWORD = os.getenv("SQL_PASSWORD")
 
-# Alternative Configuration (Repository 2 style)
+# Alternative Configuration
 DB_HOST = os.getenv("DB_HOST", SQL_SERVER.split(',')[0] if SQL_SERVER and ',' in SQL_SERVER else SQL_SERVER)
 DB_PORT = os.getenv("DB_PORT", SQL_SERVER.split(',')[1] if SQL_SERVER and ',' in SQL_SERVER else "1433")
 SQL_USER = os.getenv("SQL_USER", SQL_USERNAME)
@@ -32,7 +29,7 @@ SQL_DRIVER = "ODBC Driver 17 for SQL Server"
 # SQL QUERY TEMPLATES
 # ========================================
 
-# Call log query template (from Repository 2)
+# Call log query template (used by main.py for voice interface)
 SQL_QUERY_TEMPLATE = '''
 WITH CTE AS (
     SELECT 
@@ -58,40 +55,79 @@ WITH CTE AS (
         user_identity.address_zip,
         user_identity.address_country,
         ROW_NUMBER() OVER (ORDER BY CCCallLog.CallStartTime DESC) AS rn
-    FROM CCCallLog 
-    INNER JOIN CCIssueToken ON CCCallLog.TokenID = CCIssueToken.TokenID 
+    FROM CCCallLog
+    INNER JOIN CCIssueToken 
+        ON CCCallLog.TokenID = CCIssueToken.TokenID
     INNER JOIN user_identity 
-    ON CCIssueToken.user_id = user_identity.user_id
+        ON CCIssueToken.user_id = user_identity.user_id
     WHERE CCIssueToken.user_id = %s
-      AND CCIssueToken.Status IN ('Open','InProgress') 
-      AND CCCallLog.CallStatus IN ('Connected','Transferred')
-      AND CAST(CCCallLog.InteractionDate AS DATE) = CAST(GETDATE() AS DATE)
+      AND CCIssueToken.Status IN ('Open','InProgress','Closed')
 )
-SELECT * 
-FROM CTE 
-WHERE rn = 1 
-ORDER BY InteractionDate DESC, CallStartTime DESC
+SELECT *
+FROM CTE
+WHERE rn = 1
 '''
+
+
+# ========================================
+# HELPER FUNCTIONS
+# ========================================
+
+def rows_to_dict(cursor):
+    """
+    Convert pyodbc cursor rows to list of dictionaries
+    
+    Args:
+        cursor: pyodbc cursor with executed query
+        
+    Returns:
+        list: List of dictionaries with column names as keys
+    """
+    if not cursor.description:
+        return []
+    
+    columns = [column[0] for column in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def row_to_dict(cursor, row):
+    """
+    Convert single pyodbc row to dictionary
+    
+    Args:
+        cursor: pyodbc cursor
+        row: Single row from fetchone()
+        
+    Returns:
+        dict: Dictionary with column names as keys, or None if row is None
+    """
+    if not row or not cursor.description:
+        return None
+    
+    columns = [column[0] for column in cursor.description]
+    return dict(zip(columns, row))
+
 
 # ========================================
 # CONNECTION FUNCTIONS
 # ========================================
 
 def build_connection_string():
-    """Build pyodbc connection string (Repository 1 style)"""
+    """Build pyodbc connection string"""
     return (
         f"DRIVER={{{SQL_DRIVER}}};"
         f"SERVER={SQL_SERVER};"
         f"DATABASE={SQL_DATABASE};"
         f"UID={SQL_USERNAME};"
         f"PWD={SQL_PASSWORD};"
+        f"Connection Timeout=30;"
     )
 
 
 def get_connection():
     """
-    Get pyodbc connection (Repository 1 style)
-    Used by: auth.py, tools/database_tools.py
+    Get pyodbc connection (PRIMARY - PROVEN WORKING)
+    Used by: auth.py, tools/database_tools.py, routes.py
     Returns: pyodbc.Connection
     """
     try:
@@ -103,39 +139,65 @@ def get_connection():
 
 def get_db_connection():
     """
-    Get pymssql connection (Repository 2 style)
-    Used by: main.py (voice interface), routes.py
-    Returns: pymssql.Connection with as_dict=True
+    Get pymssql connection (SECONDARY - For compatibility)
+    Used by: main.py (voice interface) if needed
+    Returns: pymssql.Connection (NOT as_dict to avoid column name issues)
+    
+    Note: Returns regular tuples. Use rows_to_dict() to convert to dicts.
     """
     try:
         return pymssql.connect(
             server=DB_HOST,
-            port=DB_PORT,
+            port=int(DB_PORT),
             user=SQL_USER,
             password=SQL_PASSWORD,
             database=SQL_DB,
-            as_dict=True
+            as_dict=False,  # ✅ FIXED: Set to False to avoid unnamed column issues
+            timeout=30
         )
     except Exception as e:
         print(f"❌ pymssql connection error: {e}")
-        raise
+        print("⚠️  Falling back to pyodbc connection")
+        return get_connection()
 
 
 def create_db_engine():
     """
-    Create SQLAlchemy engine (Repository 2 style)
+    Create SQLAlchemy engine (TERTIARY - For ORM operations)
     Used by: Advanced queries, ORM operations
     Returns: sqlalchemy.engine.Engine
     """
     try:
+        from urllib.parse import quote_plus
+        
+        # Parse server and port
+        if ',' in SQL_SERVER:
+            host, port = SQL_SERVER.split(',')
+        else:
+            host = SQL_SERVER
+            port = '1433'
+        
+        # ✅ FIX: Escape the password (handles @ and other special chars)
+        escaped_password = quote_plus(SQL_PASSWORD)
+        escaped_username = quote_plus(SQL_USERNAME)
+        
+        # Build connection string with escaped credentials
         connection_string = (
-            f"mssql+pyodbc://{SQL_USER}:{SQL_PASSWORD}"
-            f"@{DB_HOST},{DB_PORT}/{SQL_DB}?driver=ODBC+Driver+17+for+SQL+Server"
+            f"mssql+pyodbc://{escaped_username}:{escaped_password}"
+            f"@{host}:{port}/{SQL_DATABASE}"
+            f"?driver=ODBC+Driver+17+for+SQL+Server"
+            f"&timeout=30"
         )
+        
+        print(f"📊 SQLAlchemy connecting to: {host}:{port}/{SQL_DATABASE}")
+        
         return create_engine(
             connection_string,
             echo=False,
-            pool_pre_ping=True
+            pool_pre_ping=True,
+            pool_recycle=3600,
+            pool_size=5,
+            max_overflow=10
         )
     except Exception as e:
         print(f"❌ SQLAlchemy engine creation error: {e}")
@@ -143,7 +205,7 @@ def create_db_engine():
 
 
 # ========================================
-# HELPER FUNCTIONS
+# UTILITY FUNCTIONS
 # ========================================
 
 def get_user_by_phone(phone_number: str) -> dict:
@@ -155,16 +217,12 @@ def get_user_by_phone(phone_number: str) -> dict:
     
     Returns:
         dict: User details or None if not found
-        
-    Example:
-        user = get_user_by_phone("+15551234567")
-        # Returns: {'user_id': 1, 'phone': '+15551234567', 'full_name': 'John Doe', ...}
     """
     conn = None
     cursor = None
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor(as_dict=True)
+        conn = get_connection()  # ✅ Use pyodbc (proven working)
+        cursor = conn.cursor()
         
         # Process phone number (get last 10 digits)
         processed_phone = phone_number[-10:] if len(phone_number) >= 10 else phone_number
@@ -173,12 +231,13 @@ def get_user_by_phone(phone_number: str) -> dict:
             SELECT user_id, phone, full_name, email, date_of_birth,
                    address_street, address_city, address_state, address_zip,
                    address_country, created_at, updated_at
-            FROM BankData_v2.dbo.user_identity
-            WHERE REPLACE(REPLACE(phone, '-', ''), ' ', '') = %s;
+            FROM user_identity
+            WHERE REPLACE(REPLACE(phone, '-', ''), ' ', '') = ?;
         """
         cursor.execute(query, (processed_phone,))
         row = cursor.fetchone()
-        return row if row else None
+        
+        return row_to_dict(cursor, row)
         
     except Exception as e:
         print(f"❌ Error in get_user_by_phone: {e}")
@@ -208,8 +267,8 @@ def test_connection():
     try:
         conn = get_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT 1")
-        cursor.fetchone()
+        cursor.execute("SELECT 1 AS test")
+        result = cursor.fetchone()
         cursor.close()
         conn.close()
         results["pyodbc"] = True
@@ -223,7 +282,7 @@ def test_connection():
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT 1")
-        cursor.fetchone()
+        result = cursor.fetchone()
         cursor.close()
         conn.close()
         results["pymssql"] = True
@@ -236,7 +295,7 @@ def test_connection():
     try:
         engine = create_db_engine()
         with engine.connect() as conn:
-            result = conn.execute(text("SELECT 1"))
+            result = conn.execute(text("SELECT 1 AS test"))
             result.fetchone()
         results["sqlalchemy"] = True
         print("✅ SQLAlchemy connection successful")
@@ -265,7 +324,99 @@ def get_database_info():
 
 
 # ========================================
-# CONNECTION POOL (Optional)
+# EXECUTION HELPERS
+# ========================================
+
+def execute_query(query: str, params: tuple = None, fetch_one: bool = False, as_dict: bool = True):
+    """
+    Execute a query and return results as dictionaries
+    
+    Args:
+        query (str): SQL query to execute
+        params (tuple): Query parameters
+        fetch_one (bool): If True, return single row; if False, return all rows
+        as_dict (bool): If True, return dict(s); if False, return tuple(s)
+    
+    Returns:
+        dict/list: Query results
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+    
+    try:
+        if params:
+            cursor.execute(query, params)
+        else:
+            cursor.execute(query)
+        
+        if fetch_one:
+            row = cursor.fetchone()
+            if as_dict:
+                return row_to_dict(cursor, row)
+            return row
+        else:
+            if as_dict:
+                return rows_to_dict(cursor)
+            return cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def execute_stored_proc(proc_name: str, params: dict = None, has_output: bool = False):
+    """
+    Execute a stored procedure with optional output parameters
+    
+    Args:
+        proc_name (str): Name of stored procedure
+        params (dict): Input parameters {param_name: value}
+        has_output (bool): Whether proc has output parameters
+    
+    Returns:
+        dict: Results and output parameters
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+    
+    try:
+        # Build parameter string
+        if params:
+            param_str = ", ".join([f"@{k} = ?" for k in params.keys()])
+            if has_output:
+                param_str += ", @OutputParam OUTPUT"
+            
+            query = f"EXEC {proc_name} {param_str}"
+            cursor.execute(query, tuple(params.values()))
+        else:
+            cursor.execute(f"EXEC {proc_name}")
+        
+        # Fetch results
+        results = rows_to_dict(cursor)
+        
+        # Get output parameters if any
+        output = None
+        if has_output:
+            cursor.nextset()
+            output_row = cursor.fetchone()
+            output = row_to_dict(cursor, output_row)
+        
+        conn.commit()
+        
+        return {
+            "results": results,
+            "output": output
+        }
+    except Exception as e:
+        conn.rollback()
+        print(f"❌ Stored procedure error: {e}")
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+# ========================================
+# CONNECTION POOL (Optional - Advanced)
 # ========================================
 
 class ConnectionPool:
@@ -330,8 +481,8 @@ def _check_configuration():
         missing.append("SQL_PASSWORD")
     
     if missing:
-        print(f"⚠️ Missing database configuration: {', '.join(missing)}")
-        print("⚠️ Please check your .env file")
+        print(f"⚠️  Missing database configuration: {', '.join(missing)}")
+        print("⚠️  Please check your .env file")
         return False
     
     return True
